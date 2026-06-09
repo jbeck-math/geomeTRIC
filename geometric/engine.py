@@ -846,6 +846,7 @@ class CFOUR(Engine):
         if threads is not None and threads > 1:
             raise ValueError("When using cfour engine, do not specify threads with --nt, but you may specify OMP_NUM_THREADS outside of geomeTRIC.")
         molecule = self.load_cfour_input(cfour_input)
+        self.counter = 0
         super(CFOUR, self).__init__(molecule)
 
     def load_cfour_input(self, cfour_input):
@@ -996,6 +997,9 @@ class CFOUR(Engine):
 
             subprocess.check_call('xcfour > xcfour.out 2> xcfour.err', cwd=dirname, shell=True)
             result = self.read_result(dirname)
+            print("MICHELE WANTS YOU TO TALK TO US:", self.counter)
+            shutil.move(dirname, dirname + f"_{self.counter}")
+            self.counter += 1
         except (OSError, IOError, RuntimeError, subprocess.CalledProcessError):
             raise CFOUREngineError("CFOUR executation failed")
         return result
