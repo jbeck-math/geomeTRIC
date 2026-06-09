@@ -985,13 +985,15 @@ class CFOUR(Engine):
         try:
             # Before removing tmp-files, check to see if NEWMOS file exists (from a previous single point run).
             # and back it up if needed.
-            if os.path.exists(os.path.join(dirname, 'NEWMOS')):
-                shutil.copy2(os.path.join(dirname, 'NEWMOS'), os.path.join(dirname, 'newmos_bak'))
+            #if os.path.exists(os.path.join(dirname, 'NEWMOS')):
+            #    shutil.copy2(os.path.join(dirname, 'NEWMOS'), os.path.join(dirname, 'newmos_bak'))
+
             # Run xclean to remove tmp-files
             subprocess.check_call('xclean', cwd=dirname, shell=True)
             # If the NEWMOS file was backed up, now rename it to OLDMOS so the next single point run will read it.
-            if os.path.exists(os.path.join(dirname, 'newmos_bak')):
-                shutil.move(os.path.join(dirname, 'newmos_bak'), os.path.join(dirname, 'OLDMOS'))
+            #if os.path.exists(os.path.join(dirname, 'newmos_bak')):
+            #    shutil.move(os.path.join(dirname, 'newmos_bak'), os.path.join(dirname, 'OLDMOS'))
+
             subprocess.check_call('xcfour > xcfour.out 2> xcfour.err', cwd=dirname, shell=True)
             result = self.read_result(dirname)
         except (OSError, IOError, RuntimeError, subprocess.CalledProcessError):
