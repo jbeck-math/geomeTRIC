@@ -43,6 +43,7 @@ import numpy as np
 import re
 import os
 import json
+import extrap_cc
 
 from .molecule import Molecule, format_xyz_coord
 from .nifty import bak, au2ev, eqcgmx, fqcgmx, bohr2ang, logger, getWorkQueue, queue_up_src_dest, rootdir, copy_tree_over
@@ -842,11 +843,18 @@ class CFOUR(Engine):
     """
     Run a CFOUR energy and gradient calculation.
     """
-    def __init__(self, cfour_input, threads=None):
+    def __init__(self, cfour_input, threads=None, extrap=False, save_intermed=True):
         if threads is not None and threads > 1:
             raise ValueError("When using cfour engine, do not specify threads with --nt, but you may specify OMP_NUM_THREADS outside of geomeTRIC.")
         molecule = self.load_cfour_input(cfour_input)
+
+        #attributes for the modified version of geometric
         self.counter = 0
+        self.extrap = extrap
+        self.save_intermed = save_intermed
+        if self.extrap:
+            self.extrapolator = extrap_cc.Extrapolator(3, transformable=False, alpha=1e-6)
+
         super(CFOUR, self).__init__(molecule)
 
     def load_cfour_input(self, cfour_input):
@@ -923,7 +931,7 @@ class CFOUR(Engine):
         self.template = template
         return M
 
-    def write_zmat(self, coords, dirname):
+    def write_zmat(self, coords, dirname, SCF=False):
         if not os.path.exists(dirname): os.makedirs(dirname)
         # Convert coordinates back to Angstrom
         self.M.xyzs[0] = coords.reshape(-1, 3) * bohr2ang
@@ -943,6 +951,11 @@ class CFOUR(Engine):
                         line = line+"\nPRINT=1"
                     if not self.template_props['have_symmetry_off']:
                         line = line+"\nSYMMETRY=OFF"
+                    if "CALC=CCSD" in line and SCF:
+                        calc_val = "SCF" if SCF else "CCSD"
+                        line = line.replace("CCSD", "SCF")
+                    if self.extrap and self.counter > 0 and not SCF:
+                        line = line+"\nCC_GUESS=READ"
                     if self.template_props['cfour_oneline']:
                         line = line + ")"
                 print(line, file=f)
@@ -982,6 +995,17 @@ class CFOUR(Engine):
         Run the gaussian single point calculation using the given exe.
         """
         if not os.path.exists(dirname): os.makedirs(dirname)
+        if self.extrap and self.counter > 0:
+            self.write_zmat(coords, dirname, SCF=True)
+            try:
+                subprocess.check_call('xcfour > xcfour.out 2> xcfour.err', cwd=dirname, shell=True)
+
+            except (OSError, IOError, RuntimeError, subprocess.CalledProcessError):
+
+                raise CFOUREngineError("PRELIM CFOUR executation failed")
+
+            S, C, H, nbas, nocc, nvir = extrap_cc.read_scf_results(dirname)
+            self.extrapolator.load_current_context(H, S, C)
         self.write_zmat(coords, dirname)
         try:
             # Before removing tmp-files, check to see if NEWMOS file exists (from a previous single point run).
@@ -994,11 +1018,27 @@ class CFOUR(Engine):
             # If the NEWMOS file was backed up, now rename it to OLDMOS so the next single point run will read it.
             #if os.path.exists(os.path.join(dirname, 'newmos_bak')):
             #    shutil.move(os.path.join(dirname, 'newmos_bak'), os.path.join(dirname, 'OLDMOS'))
-
+            if self.extrap and self.counter > 0:
+                t1_guess, t2_guess = self.extrapolator.guess_amplitudes()
+                extrap_cc.write_cc_guess(t1_guess, t2_guess, dirname)
             subprocess.check_call('xcfour > xcfour.out 2> xcfour.err', cwd=dirname, shell=True)
+            if self.extrap:
+                if self.counter == 0:
+                    S, C, H, nbas, nocc, nvir = extrap_cc.read_scf_results(dirname)
+                    self.extrapolator.load_current_context(H, S, C)
+
+                t1_ccsd, t2_ccsd, _ = extrap_cc.read_cc_results(nocc, nvir, dirname)
+                if self.extrap and self.counter > 0:
+                    t1_guess, t2_guess = self.extrapolator.guess_amplitudes()
+                    t_true_flat = np.concatenate((t1_ccsd.flatten(), t2_ccsd.flatten()))
+                    t_guess_flat = np.concatenate((t1_guess.flatten(), t2_guess.flatten()))
+                    error = np.linalg.norm(t_guess_flat - t_true_flat) / np.linalg.norm(t_true_flat)
+                    print("Error:", error)
+                self.extrapolator.load_amplitudes(t1_ccsd, t2_ccsd)
+
             result = self.read_result(dirname)
-            print("MICHELE WANTS YOU TO TALK TO US:", self.counter)
-            shutil.move(dirname, dirname + f"_{self.counter}")
+            if self.save_intermed:
+                shutil.move(dirname, dirname + f"_{self.counter}")
             self.counter += 1
         except (OSError, IOError, RuntimeError, subprocess.CalledProcessError):
             raise CFOUREngineError("CFOUR executation failed")

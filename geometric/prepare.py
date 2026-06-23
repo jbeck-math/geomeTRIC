@@ -310,7 +310,8 @@ def get_molecule_engine(**kwargs):
             threads_enabled = True
         elif engine_str == 'cfour':
             logger.info("CFOUR engine selected. Expecting CFOUR input for gradient calculation.\n")
-            engine = CFOUR(inputf)
+            extrap = kwargs.get('cfourextrap', False)
+            engine = CFOUR(inputf, extrap=extrap)
             if pdb is not None:
                 M = Molecule(pdb, radii=radii, fragment=frag)
                 # Make the PDB Molecule the engine's Molecule

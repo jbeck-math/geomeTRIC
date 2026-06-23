@@ -417,6 +417,7 @@ def parse_optimizer_args(*args):
     grp_software.add_argument('--qcdir', type=str, help='Provide an initial Q-Chem scratch folder (e.g. supplied initial guess).\n ')
     grp_software.add_argument('--qccnv', type=str2bool, help='Provide "yes" to Use Q-Chem style convergence criteria instead of the default.\n ')
     grp_software.add_argument('--bagelexe', type=str, help='Specify how to run Bagel, e.g. "mpirun -np 4 BAGEL".\n ')
+    grp_software.add_argument('--cfourextrap', type=str2bool, help='Provide "yes" to perform an extrapolation.\n ')
 
     grp_software.add_argument(
         '--ase-class',
