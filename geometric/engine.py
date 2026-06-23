@@ -843,7 +843,7 @@ class CFOUR(Engine):
     """
     Run a CFOUR energy and gradient calculation.
     """
-    def __init__(self, cfour_input, threads=None, extrap=False, save_intermed=True):
+    def __init__(self, cfour_input, threads=None, extrap=False, keep_intermed=True):
         if threads is not None and threads > 1:
             raise ValueError("When using cfour engine, do not specify threads with --nt, but you may specify OMP_NUM_THREADS outside of geomeTRIC.")
         molecule = self.load_cfour_input(cfour_input)
@@ -851,9 +851,9 @@ class CFOUR(Engine):
         #attributes for the modified version of geometric
         self.counter = 0
         self.extrap = extrap
-        self.save_intermed = save_intermed
+        self.keep_intermed = keep_intermed
         if self.extrap:
-            self.extrapolator = extrap_cc.Extrapolator(3, transformable=False, alpha=1e-6)
+            self.extrapolator = extrap_cc.Extrapolator(3, transformable=False, tihkonov=1e-6)
 
         super(CFOUR, self).__init__(molecule)
 
@@ -952,7 +952,6 @@ class CFOUR(Engine):
                     if not self.template_props['have_symmetry_off']:
                         line = line+"\nSYMMETRY=OFF"
                     if "CALC=CCSD" in line and SCF:
-                        calc_val = "SCF" if SCF else "CCSD"
                         line = line.replace("CCSD", "SCF")
                     if self.extrap and self.counter > 0 and not SCF:
                         line = line+"\nCC_GUESS=READ"
@@ -1018,26 +1017,40 @@ class CFOUR(Engine):
             # If the NEWMOS file was backed up, now rename it to OLDMOS so the next single point run will read it.
             #if os.path.exists(os.path.join(dirname, 'newmos_bak')):
             #    shutil.move(os.path.join(dirname, 'newmos_bak'), os.path.join(dirname, 'OLDMOS'))
+            t1_guess = np.zeros((0))
+            t2_guess = np.zeros((0))
+            l1_guess = np.zeros((0))
+            l2_guess = np.zeros((0))
             if self.extrap and self.counter > 0:
                 t1_guess, t2_guess = self.extrapolator.guess_amplitudes()
                 extrap_cc.write_cc_guess(t1_guess, t2_guess, dirname)
+                l1_guess, l2_guess = self.extrapolator.guess_amplitudes(lambda_amplitudes=True)
+                extrap_cc.write_cc_guess_lambda(l1_guess, l2_guess, dirname)
+
             subprocess.check_call('xcfour > xcfour.out 2> xcfour.err', cwd=dirname, shell=True)
+
             if self.extrap:
                 if self.counter == 0:
                     S, C, H, nbas, nocc, nvir = extrap_cc.read_scf_results(dirname)
                     self.extrapolator.load_current_context(H, S, C)
 
                 t1_ccsd, t2_ccsd, _ = extrap_cc.read_cc_results(nocc, nvir, dirname)
+                l1_ccsd, l2_ccsd = extrap_cc.read_lambda_results(nocc, nvir, dirname)
                 if self.extrap and self.counter > 0:
-                    t1_guess, t2_guess = self.extrapolator.guess_amplitudes()
                     t_true_flat = np.concatenate((t1_ccsd.flatten(), t2_ccsd.flatten()))
                     t_guess_flat = np.concatenate((t1_guess.flatten(), t2_guess.flatten()))
                     error = np.linalg.norm(t_guess_flat - t_true_flat) / np.linalg.norm(t_true_flat)
                     print("Error:", error)
+
+                    l_true_flat = np.concatenate((l1_ccsd.flatten(), l2_ccsd.flatten()))
+                    l_guess_flat = np.concatenate((l1_guess.flatten(), l2_guess.flatten()))
+                    error = np.linalg.norm(l_guess_flat - l_true_flat) / np.linalg.norm(l_true_flat)
+                    print("Error lambda:", error)
                 self.extrapolator.load_amplitudes(t1_ccsd, t2_ccsd)
+                self.extrapolator.load_amplitudes(l1_ccsd, l2_ccsd, lambda_amplitudes=True)
 
             result = self.read_result(dirname)
-            if self.save_intermed:
+            if self.keep_intermed:
                 shutil.move(dirname, dirname + f"_{self.counter}")
             self.counter += 1
         except (OSError, IOError, RuntimeError, subprocess.CalledProcessError):
