@@ -853,7 +853,7 @@ class CFOUR(Engine):
         self.extrap = extrap
         self.keep_intermed = keep_intermed
         if self.extrap:
-            self.extrapolator = extrap_cc.Extrapolator(3, transformable=False, tihkonov=1e-6)
+            self.extrapolator = extrap_cc.Extrapolator(5, transformable=True, tihkonov=1e-6)
 
         super(CFOUR, self).__init__(molecule)
 
@@ -931,7 +931,7 @@ class CFOUR(Engine):
         self.template = template
         return M
 
-    def write_zmat(self, coords, dirname, SCF=False):
+    def write_zmat(self, coords, dirname, MP2=False):
         if not os.path.exists(dirname): os.makedirs(dirname)
         # Convert coordinates back to Angstrom
         self.M.xyzs[0] = coords.reshape(-1, 3) * bohr2ang
@@ -951,9 +951,9 @@ class CFOUR(Engine):
                         line = line+"\nPRINT=1"
                     if not self.template_props['have_symmetry_off']:
                         line = line+"\nSYMMETRY=OFF"
-                    if "CALC=CCSD" in line and SCF:
-                        line = line.replace("CCSD", "SCF")
-                    if self.extrap and self.counter > 0 and not SCF:
+                    if "CALC=CCSD" in line and MP2:
+                        line = line.replace("CCSD", "MP2")
+                    if self.extrap and self.counter > 0 and not MP2:
                         line = line+"\nCC_GUESS=READ"
                     if self.template_props['cfour_oneline']:
                         line = line + ")"
@@ -995,7 +995,7 @@ class CFOUR(Engine):
         """
         if not os.path.exists(dirname): os.makedirs(dirname)
         if self.extrap and self.counter > 0:
-            self.write_zmat(coords, dirname, SCF=True)
+            self.write_zmat(coords, dirname, MP2=True)
             try:
                 subprocess.check_call('xcfour > xcfour.out 2> xcfour.err', cwd=dirname, shell=True)
 
@@ -1004,7 +1004,8 @@ class CFOUR(Engine):
                 raise CFOUREngineError("PRELIM CFOUR executation failed")
 
             S, C, H, nbas, nocc, nvir = extrap_cc.read_scf_results(dirname)
-            self.extrapolator.load_current_context(H, S, C)
+            MP2 = extrap_cc.read_mp2_results(nocc, nvir, dirname)
+            self.extrapolator.load_current_context(MP2, S, C)
         self.write_zmat(coords, dirname)
         try:
             # Before removing tmp-files, check to see if NEWMOS file exists (from a previous single point run).
@@ -1024,28 +1025,48 @@ class CFOUR(Engine):
             if self.extrap and self.counter > 0:
                 t1_guess, t2_guess = self.extrapolator.guess_amplitudes()
                 extrap_cc.write_cc_guess(t1_guess, t2_guess, dirname)
+                #TODO: does tihkonov fit twice
                 l1_guess, l2_guess = self.extrapolator.guess_amplitudes(lambda_amplitudes=True)
-                extrap_cc.write_cc_guess_lambda(l1_guess, l2_guess, dirname)
+                extrap_cc.write_cc_guess_lambda(eps, l1_guess, l2_guess, dirname)
 
             subprocess.check_call('xcfour > xcfour.out 2> xcfour.err', cwd=dirname, shell=True)
 
             if self.extrap:
                 if self.counter == 0:
                     S, C, H, nbas, nocc, nvir = extrap_cc.read_scf_results(dirname)
-                    self.extrapolator.load_current_context(H, S, C)
+                    MP2 = extrap_cc.read_mp2_results(nocc, nvir, dirname)
+                    self.extrapolator.load_current_context(MP2, S, C)
 
-                t1_ccsd, t2_ccsd, _ = extrap_cc.read_cc_results(nocc, nvir, dirname)
+                t1_ccsd, t2_ccsd = extrap_cc.read_cc_results(nocc, nvir, dirname)
                 l1_ccsd, l2_ccsd = extrap_cc.read_lambda_results(nocc, nvir, dirname)
+                t_n_iter, l_n_iter = extrap_cc.read_cc_iter(dirname)
+                print("Number of necessary CCSD iterations:", t_n_iter)
+                print("Number of necessary Lambda-CCSD iterations:", l_n_iter)
+
                 if self.extrap and self.counter > 0:
                     t_true_flat = np.concatenate((t1_ccsd.flatten(), t2_ccsd.flatten()))
                     t_guess_flat = np.concatenate((t1_guess.flatten(), t2_guess.flatten()))
                     error = np.linalg.norm(t_guess_flat - t_true_flat) / np.linalg.norm(t_true_flat)
-                    print("Error:", error)
+                    print("T Extrapolation Error:", error)
 
                     l_true_flat = np.concatenate((l1_ccsd.flatten(), l2_ccsd.flatten()))
                     l_guess_flat = np.concatenate((l1_guess.flatten(), l2_guess.flatten()))
                     error = np.linalg.norm(l_guess_flat - l_true_flat) / np.linalg.norm(l_true_flat)
-                    print("Error lambda:", error)
+                    print("Lambda Extrapolation Error:", error) 
+
+                    error = np.linalg.norm(l_true_flat - t_true_flat)
+                    eps = error
+                    print(f"Difference between T and Lambda amplitudes step {self.counter}:", error)
+
+                elif self.extrap and self.counter == 0:
+                    t_true_flat = np.concatenate((t1_ccsd.flatten(), t2_ccsd.flatten()))
+                    l_true_flat = np.concatenate((l1_ccsd.flatten(), l2_ccsd.flatten()))
+                    error = np.linalg.norm(l_true_flat - t_true_flat)
+                    eps = error
+                    print(f"Difference between T and Lambda amplitudes step {self.counter}:", error)
+
+
+
                 self.extrapolator.load_amplitudes(t1_ccsd, t2_ccsd)
                 self.extrapolator.load_amplitudes(l1_ccsd, l2_ccsd, lambda_amplitudes=True)
 
