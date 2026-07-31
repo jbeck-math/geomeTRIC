@@ -843,7 +843,7 @@ class CFOUR(Engine):
     """
     Run a CFOUR energy and gradient calculation.
     """
-    def __init__(self, cfour_input, threads=None, extrap=False, keep_intermed=True):
+    def __init__(self, cfour_input, threads=None, extrap=False, keep_intermed=True, heuristic=True):
         if threads is not None and threads > 1:
             raise ValueError("When using cfour engine, do not specify threads with --nt, but you may specify OMP_NUM_THREADS outside of geomeTRIC.")
         molecule = self.load_cfour_input(cfour_input)
@@ -851,9 +851,14 @@ class CFOUR(Engine):
         #attributes for the modified version of geometric
         self.counter = 0
         self.extrap = extrap
+        self.lambda_error_threshhold = 0
         self.keep_intermed = keep_intermed
+        self.heuristic = heuristic
+        self.activator = 1
+        self.iter_numbers = []
+        self.iter_numbers_lambda = []
         if self.extrap:
-            self.extrapolator = extrap_cc.Extrapolator(5, transformable=True, tihkonov=1e-6)
+            self.extrapolator = extrap_cc.Extrapolator(25, transformable=True, tihkonov=1e-6)
 
         super(CFOUR, self).__init__(molecule)
 
@@ -953,6 +958,8 @@ class CFOUR(Engine):
                         line = line+"\nSYMMETRY=OFF"
                     if "CALC=CCSD" in line and MP2:
                         line = line.replace("CCSD", "MP2")
+                    if "CALC=MP2" in line and not MP2:
+                        line = line.replace("MP2", "CCSD")
                     if self.extrap and self.counter > 0 and not MP2:
                         line = line+"\nCC_GUESS=READ"
                     if self.template_props['cfour_oneline']:
@@ -966,7 +973,9 @@ class CFOUR(Engine):
         # Read the file backwards for speed - however, does require fitting it in memory.
         energy = None
         gradient = []
-        for line in open(os.path.join(dirname, 'xcfour.out')).readlines()[::-1]:
+        lines = open(os.path.join(dirname, 'xcfour.out')).readlines()
+
+        for line in lines[::-1]:
             line = line.strip().expandtabs()
             if 'The final electronic energy is' in line:
                 s = line.split()
@@ -986,25 +995,38 @@ class CFOUR(Engine):
             raise CFOUREngineError("Failed to parse electronic energy from CFOUR output file.")
         if not gradient:
             raise CFOUREngineError("Failed to parse gradient from CFOUR output file.")
+        if self.heuristic:
+            if self.activator == 1 and self.counter > 0 and self.heuristic == True:
+                logger.info(f"The T heuristic did not trigger --> Initial guess this step: (T1 extrp, T2 extrp)\n")
+            elif self.activator == 0 and self.counter > 0 and self.heuristic == True:
+                logger.info(f"The T heuristic triggered and no T2 extrapolation was used --> Initial guess this step: (T1 extrp, MP2)\n")
+        logger.info(f"Number of necessary CCSD iterations: {self.iter_numbers[-1]}\n")
+
+        if self.heuristic:
+            read_lambda = any('[Warning] reading lambda amplitudes from external file.' in line for line in lines)
+            if read_lambda and self.counter > 0 and self.heuristic == True:
+                logger.info(f"The L heuristic did not trigger --> Initial guess this step: (L1 extrp, L2 extrp)\n")
+            elif read_lambda == False and self.counter > 0 and self.heuristic == True:
+                logger.info(f"The L heuristic triggered and no extrapolation was used --> Initial guess this step: (T1 conv, T2 conv)\n")
+        logger.info(f"Number of necessary Lambda-CCSD iterations: {self.iter_numbers_lambda[-1]}\n")
+
         result = {'energy':energy, 'gradient':np.array(gradient).flatten()}
         return result
 
     def calc_new(self, coords, dirname):
         """
-        Run the gaussian single point calculation using the given exe.
+        Run the cfour single point calculation using the given exe.
         """
         if not os.path.exists(dirname): os.makedirs(dirname)
-        if self.extrap and self.counter > 0:
+        if self.extrap and self.counter >= 0:
             self.write_zmat(coords, dirname, MP2=True)
             try:
                 subprocess.check_call('xcfour > xcfour.out 2> xcfour.err', cwd=dirname, shell=True)
-
-            except (OSError, IOError, RuntimeError, subprocess.CalledProcessError):
-
+                S, C, H, nbas, nocc, nvir = extrap_cc.read_scf_results(dirname)
+                MP2 = extrap_cc.read_mp2_results(nocc, nvir, dirname)
+            except (OSError, IOError, RuntimeError, subprocess.CalledProcessError, FileNotFoundError):
                 raise CFOUREngineError("PRELIM CFOUR executation failed")
 
-            S, C, H, nbas, nocc, nvir = extrap_cc.read_scf_results(dirname)
-            MP2 = extrap_cc.read_mp2_results(nocc, nvir, dirname)
             self.extrapolator.load_current_context(MP2, S, C)
         self.write_zmat(coords, dirname)
         try:
@@ -1015,6 +1037,7 @@ class CFOUR(Engine):
 
             # Run xclean to remove tmp-files
             subprocess.check_call('xclean', cwd=dirname, shell=True)
+
             # If the NEWMOS file was backed up, now rename it to OLDMOS so the next single point run will read it.
             #if os.path.exists(os.path.join(dirname, 'newmos_bak')):
             #    shutil.move(os.path.join(dirname, 'newmos_bak'), os.path.join(dirname, 'OLDMOS'))
@@ -1024,48 +1047,41 @@ class CFOUR(Engine):
             l2_guess = np.zeros((0))
             if self.extrap and self.counter > 0:
                 t1_guess, t2_guess = self.extrapolator.guess_amplitudes()
-                extrap_cc.write_cc_guess(t1_guess, t2_guess, dirname)
-                #TODO: does tihkonov fit twice
-                l1_guess, l2_guess = self.extrapolator.guess_amplitudes(lambda_amplitudes=True)
-                extrap_cc.write_cc_guess_lambda(eps, l1_guess, l2_guess, dirname)
 
+                historical_amplitudes = self.extrapolator.amplitudes.get_data()
+                prev_amplitudes = historical_amplitudes[-1]
+                prev_T2 = prev_amplitudes[1]
+
+                descriptors = self.extrapolator.descriptors.get_data()
+                prev_mp2 = descriptors[-2]
+                MP2_err = np.linalg.norm(prev_mp2 - prev_T2)**2
+
+                if self.extrapolator.fitting_error < MP2_err or self.heuristic == False:
+                    self.activator = 1
+                else:
+                    self.activator = 0
+
+                extrap_cc.write_cc_guess(self.activator, t1_guess, t2_guess, dirname)
+                l1_guess, l2_guess = self.extrapolator.guess_amplitudes(lambda_amplitudes=True)
+                extrap_cc.write_cc_guess_lambda(self.lambda_error_threshold, l1_guess, l2_guess, dirname)
             subprocess.check_call('xcfour > xcfour.out 2> xcfour.err', cwd=dirname, shell=True)
 
+            t_n_iter, l_n_iter = extrap_cc.read_cc_iter(dirname)
+            self.iter_numbers.append(t_n_iter), self.iter_numbers_lambda.append(l_n_iter)
+
             if self.extrap:
-                if self.counter == 0:
-                    S, C, H, nbas, nocc, nvir = extrap_cc.read_scf_results(dirname)
-                    MP2 = extrap_cc.read_mp2_results(nocc, nvir, dirname)
-                    self.extrapolator.load_current_context(MP2, S, C)
 
                 t1_ccsd, t2_ccsd = extrap_cc.read_cc_results(nocc, nvir, dirname)
                 l1_ccsd, l2_ccsd = extrap_cc.read_lambda_results(nocc, nvir, dirname)
-                t_n_iter, l_n_iter = extrap_cc.read_cc_iter(dirname)
-                print("Number of necessary CCSD iterations:", t_n_iter)
-                print("Number of necessary Lambda-CCSD iterations:", l_n_iter)
 
-                if self.extrap and self.counter > 0:
-                    t_true_flat = np.concatenate((t1_ccsd.flatten(), t2_ccsd.flatten()))
-                    t_guess_flat = np.concatenate((t1_guess.flatten(), t2_guess.flatten()))
-                    error = np.linalg.norm(t_guess_flat - t_true_flat) / np.linalg.norm(t_true_flat)
-                    print("T Extrapolation Error:", error)
-
-                    l_true_flat = np.concatenate((l1_ccsd.flatten(), l2_ccsd.flatten()))
-                    l_guess_flat = np.concatenate((l1_guess.flatten(), l2_guess.flatten()))
-                    error = np.linalg.norm(l_guess_flat - l_true_flat) / np.linalg.norm(l_true_flat)
-                    print("Lambda Extrapolation Error:", error) 
-
-                    error = np.linalg.norm(l_true_flat - t_true_flat)
-                    eps = error
-                    print(f"Difference between T and Lambda amplitudes step {self.counter}:", error)
-
-                elif self.extrap and self.counter == 0:
+                if self.heuristic:
                     t_true_flat = np.concatenate((t1_ccsd.flatten(), t2_ccsd.flatten()))
                     l_true_flat = np.concatenate((l1_ccsd.flatten(), l2_ccsd.flatten()))
-                    error = np.linalg.norm(l_true_flat - t_true_flat)
-                    eps = error
-                    print(f"Difference between T and Lambda amplitudes step {self.counter}:", error)
 
-
+                    error = np.linalg.norm(l_true_flat - t_true_flat)**2
+                    self.lambda_error_threshold = error
+                else:
+                    self.lambda_error_threshold = 1000
 
                 self.extrapolator.load_amplitudes(t1_ccsd, t2_ccsd)
                 self.extrapolator.load_amplitudes(l1_ccsd, l2_ccsd, lambda_amplitudes=True)
@@ -1073,8 +1089,12 @@ class CFOUR(Engine):
             result = self.read_result(dirname)
             if self.keep_intermed:
                 shutil.move(dirname, dirname + f"_{self.counter}")
+            else:
+                shutil.rmtree(dirname)
+
             self.counter += 1
-        except (OSError, IOError, RuntimeError, subprocess.CalledProcessError):
+
+        except (OSError, IOError, RuntimeError, subprocess.CalledProcessError, FileNotFoundError):
             raise CFOUREngineError("CFOUR executation failed")
         return result
 

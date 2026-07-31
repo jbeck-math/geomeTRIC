@@ -419,6 +419,7 @@ def parse_optimizer_args(*args):
     grp_software.add_argument('--bagelexe', type=str, help='Specify how to run Bagel, e.g. "mpirun -np 4 BAGEL".\n ')
     grp_software.add_argument('--cfourextrap', type=str2bool, help='Provide "yes" to perform an extrapolation.\n ')
     grp_software.add_argument('--cfourkeep', type=str2bool, help='Provide "yes" to keep the temp files at all the iterations.\n ')
+    grp_software.add_argument('--cfour_extrap_heuristic', type=str2bool, help='Provide "yes" to perform the extrapolation heuristic.\n ')
 
     grp_software.add_argument(
         '--ase-class',
